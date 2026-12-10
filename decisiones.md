@@ -186,22 +186,74 @@ it('ejecuta la función de capacidad', () => {
 
 ---
 
-## TP7 - CI/CD y Pruebas Automáticas
+# Decisiones - TP7
+## Contenedores Inmutables en el Pipeline, Integración y Pruebas E2E
 
-Se implementó un pipeline en GitHub Actions con separación de entornos (QA y PROD) usando Render y contenedores inmutables desde GHCR. Se agregó un gate de pruebas de integración y E2E con Playwright. Se modificó la aserción de borrado en pruebas de integración para lidiar con el soft-delete del backend en Go, y se extrajo el ID dinámicamente de la base de datos. Uso de IA: Asistencia para armar jobs de CI/CD, configuración de Playwright y resolución de conflictos de Git.
+### 1. Estrategia de Artefactos: *Build Once, Deploy Many* y Tags Inmutables
+* **Construcción única y publicación en GHCR:** Cuando un Pull Request se mergea a `main`, los jobs `build-backend` y `build-frontend` construyen las imágenes Docker una única vez y las publican en GitHub Container Registry (`ghcr.io`) autenticándose con `GITHUB_TOKEN`.
+* **Por qué `sha-<commit>` y nunca `latest`:** Etiquetamos cada imagen con el hash inmutable del commit (`sha-${{ github.sha }}`). El tag `latest` es mutable (se sobrescribe en cada build), lo que rompe la trazabilidad, impide hacer rollbacks determinísticos y arriesga que Producción descargue una versión más nueva que no fue validada en QA. Con `sha-`, la imagen que pasa por QA es bit a bit idéntica a la que luego se promueve a Producción.
 
+### 2. Despliegue en QA y Smoke Test
+* **Disparo por Webhooks:** Como Render tiene el *Auto-Deploy* desactivado, el job `deploy-qa` ejecuta peticiones `curl` contra los Deploy Hooks privados de `api-qa` y `front-qa` (guardados en *GitHub Environment Secrets*), pasando explícitamente `&imgURL=ghcr.io/...:sha-<commit>`.
+* **Smoke Test y manejo de *Cold Start*:** Inmediatamente después del disparo, corre un bucle de verificación HTTP contra `/health` para absorber el tiempo de despertar (*cold start*) de los contenedores en el plan gratuito de Render y confirmar que el servicio levantó antes de lanzar las pruebas de red. *(Nota técnica de defensa: dado que Render aplica Zero-Downtime Deployment manteniendo el contenedor anterior activo mientras descarga la nueva imagen, devolver el `sha` del commit en `/health` permite validar qué versión exacta está respondiendo).*
+
+### 3. Separación entre Pruebas de Integración y E2E (Playwright)
+* **Integración (`api.spec.js`):** Ejecuta peticiones HTTP directas contra `api-qa` sin levantar navegador. Valida contratos REST (códigos `200`/`400`, estructura JSON) y persistencia real contra MySQL en Aiven.
+* **End-to-End (`planes.spec.js`):** Levanta un navegador Chromium headless contra `front-qa` y simula flujos críticos completos de usuario atravesando toda la arquitectura en la nube: **React → Nginx (proxy reverso) → Go → MySQL**. Si falla Integración, el problema está en la API o la BD; si Integración pasa pero E2E falla, el defecto queda aislado en el frontend o en el enrutamiento de Nginx.
+* **Prevención de *Flaky Tests*:** Se evitaron esperas fijas (`sleep`), utilizando las aserciones con reintento automático de Playwright (`expect(...).toBeVisible()`) para tolerar latencias variables de red en la nube.
+
+### 4. Problemas encontrados y resolución
+1. **Aserción de borrado ante *Soft-Delete*:** Las pruebas de integración fallaban al verificar la eliminación de registros porque el backend en Go implementa borrado lógico (*soft-delete*) en lugar de físico. Se ajustó la prueba para extraer dinámicamente el ID creado desde la respuesta/BD y validar el estado lógico esperado.
+2. **Aislamiento de ejecución en PRs:** Para evitar que un Pull Request pise el entorno de QA, los jobs de despliegue y pruebas de red se condicionaron con `if: github.ref == 'refs/heads/main' && github.event_name == 'push'`, propagando el estado *Skipped* mediante `needs:` sin bloquear el merge.
+
+### 5. Declaración de uso de IA
+Se utilizó IA conversacional para estructurar la sintaxis de los jobs de despliegue en `ci.yml` y la configuración base de Playwright. Todo el flujo fue verificado empíricamente ejecutando corridas reales en GitHub Actions y comprobando la promoción de la misma imagen `sha-` entre QA y Producción.
 
 ---
 
-## TP8 - Infraestructura como Código
+# Decisiones - TP8
+## Infraestructura como Código (IaC) con Terraform
 
-Se implementó un entorno de `preprod` utilizando Terraform con los providers de Aiven (MySQL) y Render. Se configuró una base de datos lógica aislada en la instancia existente de Aiven para optimizar recursos, y se asoció al Render Owner ID del equipo. Uso de IA: Asistencia en la creación del código HCL, debugging de IDs de la API de Render y resolución de exportación de variables en Windows.
+### 1. Enfoque Declarativo, Idempotencia y Entorno Efímero (`preprod`)
+* **Por qué Terraform (HCL):** A diferencia de un script imperativo paso a paso, Terraform permite declarar el estado final deseado en `infra/main.tf`. Es **idempotente**: ejecutar `terraform apply` repetidas veces converge al mismo estado sin duplicar recursos.
+* **Ciclo de vida efímero:** Para no agotar la cuota gratuita mensual de Render ni mantener servidores ociosos, `preprod` se levanta bajo demanda con `terraform apply`, se valida y se elimina limpiamente con `terraform destroy` respetando el grafo de dependencias inverso.
+* **Por qué Terraform no afecta QA ni PROD:** Los entornos de QA y Producción fueron aprovisionados manualmente en el TP6 (*ClickOps*), por lo que no están declarados en `infra/main.tf` ni registrados en `terraform.tfstate`.
 
+### 2. Derivación Dinámica de Dependencias (Sin Hardcoding)
+* **Base de datos aislada en Aiven:** Mediante `data.aiven_mysql.qa_service`, Terraform consulta la instancia MySQL existente y aprovisiona una base de datos lógica independiente (`app_preprod`) junto con su usuario dedicado (`preprod_user`).
+* **Inyección encadenada de configuración:** Terraform construye dinámicamente la cadena `DB_DSN` tomando el host de Aiven y la contraseña generada para `preprod_user`, y la inyecta en `render_web_service.api`. Luego toma el atributo `.url` resultante de dicha API y lo inyecta como `BACKEND_URL` en `render_web_service.front` para que el proxy reverso de Nginx enrute el tráfico sin valores hardcodeados.
+
+### 3. Gestión de Estado, Seguridad y Detección de *Drift*
+* **Aislamiento de `terraform.tfstate`:** El archivo de estado local está excluido en `.gitignore` porque almacena en **texto plano** credenciales generadas en tiempo de ejecución (como la contraseña de `preprod_user`).
+* **Versionado de `.terraform.lock.hcl`:** Este archivo sí se versiona en Git para fijar las versiones exactas y los *hashes* criptográficos de los providers (`aiven/aiven` y `render-oss/render`), garantizando reproducibilidad en cualquier entorno.
+* **Credenciales por entorno:** Los bloques `provider` no contienen secretos; leen `AIVEN_TOKEN`, `RENDER_API_KEY` y `RENDER_OWNER_ID` desde las variables de entorno del sistema operativo.
+* **Detección de *Drift*:** Si un recurso es modificado o eliminado manualmente desde el panel web de Render, `terraform plan` cruza `main.tf` (estado deseado), `terraform.tfstate` (mapa local) y la API real de Render para detectar el desfase y proponer su recreación (`add`).
+
+### 4. Problemas encontrados y resolución
+1. **Error `invalid ownerID` en Render:** Inicialmente se exportó el ID de un servicio en lugar del ID de cuenta/workspace. Se resolvió consultando el endpoint oficial `GET https://api.render.com/v1/owners` autenticado con `RENDER_API_KEY` para obtener el `usr-...` válido.
+2. **Exportación de secretos en Windows (Git Bash):** Se documentó la carga de variables mediante `export` en sesión de terminal antes de correr `plan`/`apply` para evitar dejar claves en archivos locales o en el historial de Git.
+
+### 5. Declaración de uso de IA
+Se utilizó IA para generar la estructura base de los bloques `resource` y `data` en HCL para los providers de Aiven y Render, y para diagnosticar el error de validación de `ownerID` en la API de Render. Se verificó ejecutando ciclos reales de `terraform plan`, `terraform apply` y `terraform destroy`.
 
 ---
 
-## TP9 - DevSecOps y Observabilidad
-- **Dependabot:** Se mergeó el PR #54 que actualizaba `@vitejs/plugin-react` de la versión 6.1.1 a la 6.1.2. Se decidió avanzar con este PR porque es un salto de versión tipo patch (seguro, sin breaking changes) y todo el pipeline de integración continua finalizó en verde.
-- **UptimeRobot:** El monitor externo detectó la caída de producción y alertó por correo electrónico en menos de 30 segundos.
-- **Sentry:** Según las métricas capturadas, la operación más demandada en el frontend fue `GET front-prod-9tvm.onrender.com`, siendo también la más lenta con un tiempo de latencia P95 de 782.03ms.
-- **Uso de IA:** Se utilizó IA (Gemini) como asistente para generar la configuración de Terraform (TP8), resolver errores de autenticación con el Owner ID en la API de Render, y configurar la instrumentación de Sentry (TP9).
+# Decisiones - TP9
+## DevSecOps, Observabilidad y Mejora Continua
+
+### 1. Seguridad *Shift-Left* en el Repositorio
+Se activaron tres capas automáticas de seguridad para detectar vulnerabilidades antes de llegar a Producción:
+1. **Dependabot (`.github/dependabot.yml`):** Escanea dependencias (`gomod`, `npm` y `github-actions`) y abre Pull Requests automáticos ante versiones con vulnerabilidades conocidas (SCA), los cuales deben pasar el Quality Gate antes de mergearse.
+2. **CodeQL (`.github/workflows/codeql.yml`):** Ejecuta análisis estático de seguridad (SAST) sobre Go y JavaScript en cada push/PR buscando patrones inseguros (como inyección SQL o XSS).
+3. **Secret Scanning y Push Protection:** Bloquea en tiempo real cualquier `git push` que contenga tokens o credenciales con formato conocido. *(Limitación conocida: no detecta contraseñas genéricas sin patrón estructural ni secretos comprometidos antes de habilitar la regla).*
+
+### 2. Monitoreo Externo vs. Observabilidad Interna
+* **Monitoreo Externo (UptimeRobot):** Evalúa disponibilidad desde afuera como caja negra haciendo peticiones HTTP periódicas a `/health`. Responde si el servicio está *UP* o *DOWN* (el monitor se mantiene pausado fuera de las pruebas para preservar la cuota gratuita).
+* **Observabilidad Interna (Sentry):** Instrumentado mediante los SDKs oficiales dentro de Go y React. Mientras que UptimeRobot puede marcar *UP* si el servidor HTTP de Go responde `200 OK` aunque la base de datos Aiven esté caída, **Sentry** captura las excepciones internas (`500`, *stack traces* completos con archivo y línea exacta) y mide tiempos de respuesta (**P50** y **P95**) etiquetados por entorno (`SENTRY_ENVIRONMENT`).
+* **Seguridad del `SENTRY_DSN` en Frontend:** El DSN queda expuesto en el bundle de React porque es una llave de **solo escritura (ingesta)**: autoriza únicamente a enviar eventos de error hacia el proyecto, sin permitir leer errores registrados ni modificar configuraciones.
+
+### 3. Cultura *Blameless* y Mejora Continua
+Ante degradaciones o incidentes detectados en Producción (como latencia elevada en *cold starts* o fallos de conexión a BD), se aplica un enfoque *blameless* centrado en el sistema: cada hallazgo se traduce en una tarea técnica accionable dentro del tablero Kanban en GitHub Projects para fortalecer la resiliencia del pipeline y la aplicación.
+
+### 4. Declaración de uso de IA
+Se utilizó IA como soporte para configurar el archivo `dependabot.yml`, integrar los middlewares de captura de errores y performance del SDK de Sentry en Go/React, y redactar la documentación técnica de cierre. Toda la instrumentación fue verificada provocando errores controlados y caídas simuladas reflejadas en los paneles de Sentry y UptimeRobot.
