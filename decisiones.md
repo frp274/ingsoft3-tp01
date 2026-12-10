@@ -161,6 +161,9 @@ it('ejecuta la función de capacidad', () => {
     calcularCapacidadRestante(100, 20); // Se ejecutan todas las líneas... ¡pero no hay ningún expect()!
 });
 ```
+
+### 7. Declaración de uso de IA
+Se utilizó IA conversacional para adaptar la estructura de *Table-Driven Tests* en Go (`t.Run`) y la configuración de umbrales de cobertura en Vitest (`@vitest/coverage-v8`). Todo fue verificado empíricamente provocando fallos reales de cobertura (<80%) en los PRs #27 y #28 para comprobar el bloqueo del Quality Gate.
 ---
 
 # Decisiones - TP6
@@ -182,6 +185,14 @@ it('ejecuta la función de capacidad', () => {
 * **Deploy Hooks y Environments:** Se integró GitHub Actions con Render utilizando *Deploy Hooks* seguros almacenados como secretos en los *Environments* de GitHub (`qa` y `production`).
 * **Compuerta Humana (Required Reviewers):** Se configuró el entorno de `production` en GitHub exigiendo una aprobación manual obligatoria antes de que el pipeline ejecute el despliegue hacia producción, implementando formalmente una estrategia de *Continuous Delivery*.
 * **Congelamiento de Versión:** Se cerró el práctico generando y publicando el tag y la release `v6.0.0` en GitHub, garantizando la trazabilidad exacta del estado de la aplicación.
+
+---
+### 4. Entornos, Smoke Test, Rollback y Problemas Encontrados
+* **Servicios desplegados:** Cuatro Web Services en Render con runtime Docker y *Auto-Deploy* desactivado (`front-qa`, `api-qa`, `front-prod`, `api-prod`), verificados mediante el endpoint de salud `/api/health`.
+* **Qué valida el Smoke Test:** Ejecuta peticiones HTTP con reintentos contra `/api/health` inmediatamente después del disparo del webhook en QA para absorber el *cold start* del plan gratuito y confirmar que el contenedor levantó y responde `HTTP 200` antes de lanzar Playwright.
+* **Patrón de despliegue y Rollback medido:** Render ejecuta *Zero-Downtime Deployment* (mantiene el contenedor anterior activo mientras descarga y levanta la nueva imagen `sha-`). Ante un fallo en Producción, el *rollback* se ejecuta mediante *Re-run* del job `deploy-prod` sobre el último commit estable en `main`, restaurando la versión anterior en ~2 minutos sin intervención manual en Render.
+* **Problemas encontrados y resolución:** Inicialmente los contenedores gratuitos hibernaban tras 15 minutos de inactividad provocando *timeouts* en los primeros requests; se resolvió incorporando un bucle de espera/reintento en el Smoke Test del pipeline. Además, se validó el flujo de compuerta humana rechazando un pase a Producción con motivo documentado antes de promover una versión estable.
+* **Declaración de uso de IA:** Se utilizó IA para estructurar los *Deploy Hooks* parametrizados con `imgURL` en `ci.yml` y la plantilla dinámica `default.conf.template` de Nginx con `envsubst`. Se verificó ejecutando promociones reales de imágenes `sha-` entre QA y Producción.
 
 
 ---
