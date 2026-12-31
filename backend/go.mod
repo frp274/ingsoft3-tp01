@@ -1,6 +1,6 @@
 module github.com/frp274/ingsoft3-tp01/backend
 
-go 1.22
+go 1.25.0
 
 require (
 	github.com/getsentry/sentry-go v0.28.1
@@ -13,5 +13,5 @@ require (
 	github.com/stretchr/objx v0.5.3 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/sys v0.18.0 // indirect
-	golang.org/x/text v0.14.0 // indirect
+	golang.org/x/text v0.39.0 // indirect
 )
